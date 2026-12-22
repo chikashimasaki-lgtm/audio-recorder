@@ -290,6 +290,10 @@ console.log('\n【9】配線（ブラウザで動かせない分の静的検査�
   eq(/画面全体ではありません/.test(tplSrc), true, '使い方で共有の種類（タブ／画面全体ではない）を案内している');
 }
 
-console.log('\n' + '─'.repeat(62));
-console.log(fail === 0 ? `全 ${pass} 項目 合格` : `${pass} 合格 / ${fail} 失敗`);
-process.exit(fail === 0 ? 0 : 1);
+(async () => {
+  console.log('\n【画面】録音の開始・停止の重なり');
+  await require('./recorder.js')(eq);
+  console.log('\n' + '─'.repeat(62));
+  console.log(fail === 0 ? `全 ${pass} 項目 合格` : `${pass} 合格 / ${fail} 失敗`);
+  process.exit(fail === 0 ? 0 : 1);
+})().catch(e => { console.error(e); process.exit(1); });
