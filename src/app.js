@@ -19,6 +19,8 @@ const TICK_MS = 250;               // レベル計測と表示の更新間隔
 const state = {
   stream: null,        // getDisplayMedia のストリーム（映像トラックを含む）
   recorder: null,
+  busy: false,         // 開始の選択ダイアログ中・停止処理中（ボタンの二度押しを防ぐ）
+  endedMs: 0,          // 停止した時点の録音時間（停止後の表示はこの値で止める）
   chunks: [],
   mime: '',
   startedAt: 0,        // 録音開始時刻
@@ -41,7 +43,7 @@ const $ = sel => document.querySelector(sel);
 /* ── 経過時間 ────────────────────────────────────────────────────────────── */
 
 function elapsedMs() {
-  if (!state.startedAt) return 0;
+  if (!state.startedAt) return state.endedMs;
   const pausedNow = state.pausedAt ? Date.now() - state.pausedAt : 0;
   return Date.now() - state.startedAt - state.pausedTotal - pausedNow;
 }
@@ -49,7 +51,12 @@ function elapsedMs() {
 /* ── 録音の開始・停止 ────────────────────────────────────────────────────── */
 
 async function start() {
-  if (state.recorder) return;
+  if (state.recorder || state.busy) return;
+  state.busy = true;
+  try { await startRecording(); } finally { state.busy = false; }
+}
+
+async function startRecording() {
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     toast('この環境ではタブ音声を取得できません（https のページで、パソコンのChromeをお使いください）', 'err');
@@ -98,11 +105,22 @@ async function start() {
   state.pausedTotal = 0;
   state.pausedAt = 0;
   state.savedCount = 0;
+  state.startedAt = 0;
+  state.endedMs = 0;
+  $('#silence').hidden = true;
+  renderMarkers();
 
   // 記録するのは音声だけ。映像トラックは共有セッションの維持に必要なので止めない。
   const audioOnly = new MediaStream(audioTracks);
   const bps = Number($('#bitrate').value);
-  state.recorder = new MediaRecorder(audioOnly, { mimeType: mime, audioBitsPerSecond: bps });
+  try {
+    state.recorder = new MediaRecorder(audioOnly, { mimeType: mime, audioBitsPerSecond: bps });
+  } catch (e) {   // 共有だけが残って「共有中」の表示が消えないのを防ぐ
+    stream.getTracks().forEach(t => t.stop());
+    state.stream = null;
+    toast('録音を開始できませんでした：' + (e && e.message ? e.message : e), 'err');
+    return;
+  }
   state.recorder.ondataavailable = e => { if (e.data && e.data.size) state.chunks.push(e.data); };
   state.recorder.onerror = e => toast('録音でエラーが起きました：' + (e.error && e.error.message ? e.error.message : e), 'err');
 
@@ -134,8 +152,15 @@ async function start() {
 }
 
 async function stop() {
-  if (!state.recorder) return;
+  // 共有終了・上限到達・停止ボタンが重なると、停止待ちの間に二重で保存されるため1回だけ通す
+  if (!state.recorder || state.busy) return;
+  state.busy = true;
+  try { await stopRecording(); } finally { state.busy = false; }
+}
+
+async function stopRecording() {
   const rec = state.recorder;
+  const ms = elapsedMs();   // 停止待ちの時間を録音時間に含めない
   // 既に止まっている（ブラウザ側で録音が終わった）場合、onstop はもう来ないので待たない。
   if (rec.state !== 'inactive') {
     const done = new Promise(res => { rec.onstop = res; });
@@ -153,11 +178,15 @@ async function stop() {
   const blob = new Blob(state.chunks, { type: state.mime });
   state.recorder = null;
   state.stream = null;
+  state.startedAt = 0;      // 停止後も時計が進み続けないように、ここで確定させる
+  state.pausedAt = 0;
+  state.endedMs = ms;
   $('#surface-note').hidden = true;
+  $('#silence').hidden = true;
   render();
 
   if (!blob.size) { toast('録音データが空でした（音声が共有されていない可能性があります）', 'err'); return; }
-  saveRecording(blob, elapsedMs());
+  await saveRecording(blob, ms);
 }
 
 function togglePause() {
@@ -362,7 +391,10 @@ function toast(msg, kind) {
 async function requestWakeLock() {
   try {
     if (navigator.wakeLock && navigator.wakeLock.request) {
-      state.wakeLock = await navigator.wakeLock.request('screen');
+      const lock = await navigator.wakeLock.request('screen');
+      state.wakeLock = lock;
+      // タブを切り替えるとブラウザ側で解除される。null に戻さないと、戻ってきたときに取り直せない
+      lock.addEventListener('release', () => { if (state.wakeLock === lock) state.wakeLock = null; });
     }
   } catch (_) { /* 非対応・拒否でも録音は続ける */ }
 }
